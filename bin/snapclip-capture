@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Screen capture for snapclip.
+
+    snapclip-capture full   OUT.png
+    snapclip-capture region OUT.png
+
+Exit 0 on success, 1 if the user cancelled, 2 on error. Nothing is written to
+OUT.png unless the capture succeeded, which is what lets the caller treat cancel
+as a completely silent no-op.
+
+Written against GDK directly rather than shelling out to flameshot: Debian's
+flameshot 14.0.0-4 (Qt 6.10.2) hangs indefinitely in every capture mode on this
+system, so it cannot be relied on.
+
+Region mode: drag to create a selection, drag the 8 handles to resize it, drag
+inside to move it, Enter or double-click accepts, Esc cancels.
+"""
+
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gtk  # noqa: E402
+
+HANDLE = 9      # drawn handle square, px
+HIT = 13        # grab radius around a handle, px
+MIN_SIZE = 5    # drags smaller than this are treated as a stray click
+
+# handle order: nw n ne e se s sw w
+CURSORS = ["nw-resize", "n-resize", "ne-resize", "e-resize",
+           "se-resize", "s-resize", "sw-resize", "w-resize"]
+
+
+def grab_root():
+    root = Gdk.get_default_root_window()
+    pb = Gdk.pixbuf_get_from_window(root, 0, 0, root.get_width(), root.get_height())
+    if pb is None:
+        raise RuntimeError("could not read the root window")
+    return pb
+
+
+def save(pixbuf, path):
+    # compression 1 keeps the hotkey feeling instant; these are transient shots
+    pixbuf.savev(path, "png", ["compression"], ["1"])
+
+
+class RegionSelector(Gtk.Window):
+    def __init__(self, pixbuf, out_path):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.pixbuf = pixbuf
+        self.out_path = out_path
+        self.accepted = False
+
+        self.sw = pixbuf.get_width()
+        self.sh = pixbuf.get_height()
+
+        self.start = None       # anchor of an in-progress new drag
+        self.sel = None         # (x1, y1, x2, y2) in image coords
+        self.mode = None        # None | "new" | "move" | int handle index
+        self.grab_off = None
+
+        self.set_app_paintable(True)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_default_size(self.sw, self.sh)
+        self.move(0, 0)
+        self.fullscreen()
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+        )
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("key-press-event", self.on_key)
+        self.connect("realize", self.on_realize)
+
+    def on_realize(self, *_):
+        self.get_window().set_cursor(
+            Gdk.Cursor.new_from_name(self.get_display(), "crosshair"))
+
+    # ---------------------------------------------------------------- geometry
+    def rect(self):
+        """Selection as (x, y, w, h), normalised and clamped to the screen."""
+        if not self.sel:
+            return None
+        x1, y1, x2, y2 = self.sel
+        x, y = int(min(x1, x2)), int(min(y1, y2))
+        w, h = int(abs(x2 - x1)), int(abs(y2 - y1))
+        x, y = max(0, x), max(0, y)
+        w, h = min(w, self.sw - x), min(h, self.sh - y)
+        return (x, y, w, h)
+
+    def handle_points(self):
+        r = self.rect()
+        if not r:
+            return []
+        x, y, w, h = r
+        cx, cy = x + w // 2, y + h // 2
+        return [(x, y), (cx, y), (x + w, y), (x + w, cy),
+                (x + w, y + h), (cx, y + h), (x, y + h), (x, cy)]
+
+    def handle_at(self, px, py):
+        for i, (hx, hy) in enumerate(self.handle_points()):
+            if abs(px - hx) <= HIT and abs(py - hy) <= HIT:
+                return i
+        return None
+
+    def inside(self, px, py):
+        r = self.rect()
+        if not r:
+            return False
+        x, y, w, h = r
+        return x <= px <= x + w and y <= py <= y + h
+
+    # ------------------------------------------------------------------ drawing
+    def on_draw(self, _widget, cr):
+        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.paint()
+
+        cr.set_source_rgba(0, 0, 0, 0.5)
+        cr.paint()
+
+        r = self.rect()
+        if not r or r[2] == 0 or r[3] == 0:
+            self.draw_hint(cr)
+            return True
+        x, y, w, h = r
+
+        # punch the selection back through at full brightness
+        cr.save()
+        cr.rectangle(x, y, w, h)
+        cr.clip()
+        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        cr.set_source_rgb(0.35, 0.72, 1.0)
+        cr.set_line_width(1.0)
+        cr.rectangle(x + 0.5, y + 0.5, w, h)
+        cr.stroke()
+
+        for hx, hy in self.handle_points():
+            cr.rectangle(hx - HANDLE / 2, hy - HANDLE / 2, HANDLE, HANDLE)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill_preserve()
+        cr.set_source_rgb(0.20, 0.52, 0.90)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        self.draw_badge(cr, x, y, w, h)
+        return True
+
+    def draw_badge(self, cr, x, y, w, h):
+        label = "%d x %d" % (w, h)
+        cr.select_font_face("Sans")
+        cr.set_font_size(13)
+        ext = cr.text_extents(label)
+        bw, bh = ext.width + 14, 22
+        bx = x
+        by = y - bh - 6
+        if by < 0:                      # selection hugs the top edge
+            by = y + h + 6
+        if bx + bw > self.sw:
+            bx = self.sw - bw
+
+        cr.set_source_rgba(0.10, 0.11, 0.13, 0.92)
+        cr.rectangle(bx, by, bw, bh)
+        cr.fill()
+        cr.set_source_rgb(0.92, 0.94, 0.96)
+        cr.move_to(bx + 7, by + bh - 7)
+        cr.show_text(label)
+
+    def draw_hint(self, cr):
+        lines = ["Drag to select a region",
+                 "handles resize  ·  Enter accepts  ·  Esc cancels"]
+        cr.select_font_face("Sans")
+        sizes = [20, 14]
+        widths = []
+        for text, size in zip(lines, sizes):
+            cr.set_font_size(size)
+            widths.append(cr.text_extents(text).width)
+        bw = max(widths) + 44
+        bh = 84
+        bx = (self.sw - bw) / 2
+        by = (self.sh - bh) / 2
+
+        cr.set_source_rgba(0.10, 0.11, 0.13, 0.88)
+        cr.rectangle(bx, by, bw, bh)
+        cr.fill()
+        for i, (text, size) in enumerate(zip(lines, sizes)):
+            cr.set_font_size(size)
+            cr.set_source_rgb(0.93, 0.95, 0.97) if i == 0 else \
+                cr.set_source_rgb(0.62, 0.66, 0.72)
+            cr.move_to(bx + (bw - widths[i]) / 2, by + 36 + i * 28)
+            cr.show_text(text)
+
+    # ------------------------------------------------------------------- input
+    def on_press(self, _w, ev):
+        if ev.button != 1:
+            return True
+        if ev.type == Gdk.EventType._2BUTTON_PRESS and self.inside(ev.x, ev.y):
+            self.accept()
+            return True
+
+        idx = self.handle_at(ev.x, ev.y) if self.sel else None
+        if idx is not None:
+            self.mode = idx
+        elif self.inside(ev.x, ev.y):
+            x, y, w, h = self.rect()
+            self.mode = "move"
+            self.grab_off = (ev.x - x, ev.y - y, w, h)
+        else:
+            self.mode = "new"
+            self.start = (ev.x, ev.y)
+            self.sel = (ev.x, ev.y, ev.x, ev.y)
+        self.queue_draw()
+        return True
+
+    def on_release(self, _w, ev):
+        if ev.button != 1:
+            return True
+        if self.mode == "new":
+            r = self.rect()
+            if not r or r[2] < MIN_SIZE or r[3] < MIN_SIZE:
+                self.sel = None     # stray click, not a selection
+        self.mode = None
+        self.queue_draw()
+        return True
+
+    def on_motion(self, _w, ev):
+        if self.mode is None:
+            self.update_cursor(ev.x, ev.y)
+            return True
+
+        if self.mode == "new":
+            self.sel = (self.start[0], self.start[1], ev.x, ev.y)
+        elif self.mode == "move":
+            ox, oy, w, h = self.grab_off
+            nx = min(max(0, ev.x - ox), self.sw - w)
+            ny = min(max(0, ev.y - oy), self.sh - h)
+            self.sel = (nx, ny, nx + w, ny + h)
+        else:
+            self.resize_by_handle(self.mode, ev.x, ev.y)
+
+        self.queue_draw()
+        return True
+
+    def resize_by_handle(self, idx, px, py):
+        x, y, w, h = self.rect()
+        x1, y1, x2, y2 = x, y, x + w, y + h
+        px = min(max(0, px), self.sw)
+        py = min(max(0, py), self.sh)
+
+        if idx in (0, 6, 7):        # left edge
+            x1 = px
+        if idx in (2, 3, 4):        # right edge
+            x2 = px
+        if idx in (0, 1, 2):        # top edge
+            y1 = py
+        if idx in (4, 5, 6):        # bottom edge
+            y2 = py
+        self.sel = (x1, y1, x2, y2)
+
+    def update_cursor(self, px, py):
+        name = "crosshair"
+        if self.sel:
+            idx = self.handle_at(px, py)
+            if idx is not None:
+                name = CURSORS[idx]
+            elif self.inside(px, py):
+                name = "move"
+        win = self.get_window()
+        if win:
+            win.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), name))
+
+    def on_key(self, _w, ev):
+        key = Gdk.keyval_name(ev.keyval)
+        if key == "Escape":
+            self.cancel()
+        elif key in ("Return", "KP_Enter"):
+            self.accept()
+        return True
+
+    # ------------------------------------------------------------------ finish
+    def accept(self):
+        r = self.rect()
+        if not r or r[2] < MIN_SIZE or r[3] < MIN_SIZE:
+            return
+        x, y, w, h = r
+        save(GdkPixbuf.Pixbuf.new_subpixbuf(self.pixbuf, x, y, w, h), self.out_path)
+        self.accepted = True
+        Gtk.main_quit()
+
+    def cancel(self):
+        self.accepted = False
+        Gtk.main_quit()
+
+
+def run_region(out_path):
+    pixbuf = grab_root()
+    win = RegionSelector(pixbuf, out_path)
+    win.show_all()
+    # Take the keyboard so Esc reaches us even though we are undecorated.
+    win.get_window().focus(Gdk.CURRENT_TIME)
+    Gtk.main()
+    return 0 if win.accepted else 1
+
+
+def main(argv):
+    if len(argv) != 3 or argv[1] not in ("full", "region"):
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        print("usage: snapclip-capture {full|region} OUT.png", file=sys.stderr)
+        return 2
+    mode, out_path = argv[1], argv[2]
+    try:
+        if mode == "full":
+            save(grab_root(), out_path)
+            return 0
+        return run_region(out_path)
+    except Exception as exc:  # noqa: BLE001 - surface any failure to the caller
+        print("snapclip-capture: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

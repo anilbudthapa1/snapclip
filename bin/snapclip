@@ -1,0 +1,113 @@
+#!/bin/sh
+# snapclip -- capture a screenshot, archive it, and put it on the clipboard.
+#
+#   snapclip full     whole screen, no prompt
+#   snapclip region   drag a region, resize it with the handles, Enter to accept,
+#                     Esc to cancel
+#
+# Cancelling must be a completely silent no-op: no file, no notification, and
+# the previous clipboard contents left untouched.
+
+set -eu
+
+APP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+DAEMON="$APP_DIR/bin/snapclipd"
+CAPTURE="$APP_DIR/bin/snapclip-capture"
+SOCK="${XDG_RUNTIME_DIR:-/tmp}/snapclip.sock"
+SHOTS="${SNAPCLIP_DIR:-$HOME/Pictures/Screenshots}"
+
+usage() {
+    cat >&2 <<EOF
+usage: snapclip {full|region|daemon}
+
+  full     capture the entire screen
+  region   select a region; drag the handles to resize, Enter accepts, Esc cancels
+  daemon   run the clipboard daemon in the foreground
+EOF
+}
+
+# Hand the path to the daemon, which owns the clipboard selection for as long as
+# it lives. Falls back to starting the daemon, then to a forked xclip so a
+# screenshot is never silently lost.
+copy_to_clipboard() {
+    _img=$1
+
+    if send_path "$_img"; then
+        return 0
+    fi
+
+    if [ -x "$DAEMON" ]; then
+        setsid "$DAEMON" >/dev/null 2>&1 &
+        # Give it a moment to bind the socket.
+        _tries=0
+        while [ "$_tries" -lt 20 ]; do
+            if send_path "$_img"; then
+                return 0
+            fi
+            _tries=$((_tries + 1))
+            sleep 0.1
+        done
+    fi
+
+    echo "snapclip: daemon unreachable, falling back to xclip" >&2
+    xclip -selection clipboard -t image/png -i "$_img" >/dev/null 2>&1 &
+}
+
+send_path() {
+    python3 - "$1" "$SOCK" 2>/dev/null <<'PY'
+import socket, sys
+path, sock = sys.argv[1], sys.argv[2]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(2)
+    s.connect(sock)
+    s.sendall((path + "\n").encode())
+PY
+}
+
+mode=${1:-}
+case "$mode" in
+    full|region) ;;
+    daemon) exec "$DAEMON" ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; exit 2 ;;
+esac
+
+[ -x "$CAPTURE" ] || {
+    echo "snapclip: missing $CAPTURE" >&2
+    exit 1
+}
+
+mkdir -p "$SHOTS"
+tmp=$(mktemp "${TMPDIR:-/tmp}/snapclip.XXXXXX.png")
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+# Exit 1 means the user pressed Esc; exit 2 is a real error worth reporting.
+# Either way nothing was written, so a cancel stays a silent no-op.
+set +e
+"$CAPTURE" "$mode" "$tmp"
+rc=$?
+set -e
+
+[ "$rc" -eq 2 ] && exit 1
+[ "$rc" -eq 0 ] || exit 0   # cancelled
+[ -s "$tmp" ] || exit 0
+
+stamp=$(date +%F_%H-%M-%S)
+dest="$SHOTS/Screenshot_$stamp.png"
+n=1
+while [ -e "$dest" ]; do
+    dest="$SHOTS/Screenshot_${stamp}_$n.png"
+    n=$((n + 1))
+done
+
+mv "$tmp" "$dest"
+chmod 644 "$dest"
+
+copy_to_clipboard "$dest"
+
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i "$dest" -t 2500 \
+        "Screenshot copied" "$(basename "$dest")" 2>/dev/null || true
+fi
+
+printf '%s\n' "$dest"

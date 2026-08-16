@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Identify a key and print the accelerator string install.sh expects.
+
+Opens a small window; press the key you want to use. It reports the keysym and
+the ready-to-paste SNAPCLIP_*_KEY value, then exits. Esc quits without choosing.
+
+Useful because X maps keysyms like Menu (keycode 135) whether or not the
+keyboard physically has that key -- the only way to know is to press it.
+"""
+
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
+
+MODIFIERS = {
+    "Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R",
+    "Super_L", "Super_R", "Meta_L", "Meta_R", "ISO_Level3_Shift",
+}
+
+
+class KeyTest(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="snapclip key test")
+        self.set_default_size(560, 220)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+
+        self.label = Gtk.Label()
+        self.label.set_markup(
+            "<span size='x-large' weight='bold'>Press the key you want to test</span>\n\n"
+            "<span foreground='#888'>Hold Ctrl too if you like — it will be reported.\n"
+            "Esc quits without choosing.</span>")
+        self.label.set_justify(Gtk.Justification.CENTER)
+        self.add(self.label)
+
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", Gtk.main_quit)
+
+    def on_key(self, _w, ev):
+        name = Gdk.keyval_name(ev.keyval)
+        if name in MODIFIERS:
+            return True                      # wait for a real key
+        if name == "Escape":
+            print("cancelled -- Esc pressed (so Esc itself definitely works)")
+            Gtk.main_quit()
+            return True
+
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(ev.state & Gdk.ModifierType.MOD1_MASK)
+        supr = bool(ev.state & Gdk.ModifierType.SUPER_MASK)
+
+        accel = ""
+        if ctrl:
+            accel += "<Primary>"
+        if alt:
+            accel += "<Alt>"
+        if shift:
+            accel += "<Shift>"
+        if supr:
+            accel += "<Super>"
+        accel += name
+
+        print("keysym   : %s" % name)
+        print("keycode  : %d" % ev.hardware_keycode)
+        print("accel    : %s" % accel)
+        print()
+        if not ctrl:
+            print("Note: Ctrl was not held, so this is the bare key.")
+            print("      For snapclip you want '<Primary>%s'." % name)
+            accel = "<Primary>%s" % name
+        print("Use it with:")
+        print("  cd ~/app/snapclip && ./uninstall.sh && \\")
+        print("    SNAPCLIP_REGION_KEY='%s' ./install.sh" % accel)
+
+        Gtk.main_quit()
+        return True
+
+
+def main():
+    win = KeyTest()
+    win.show_all()
+    win.present()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
