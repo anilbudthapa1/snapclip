@@ -5,7 +5,7 @@ Instant screenshots straight onto the clipboard, for Kali / XFCE on X11.
 | Hotkey | Action |
 |---|---|
 | `Ctrl+Print` | Capture the whole screen |
-| `Ctrl+Menu` | Select a region — drag, resize with the handles, `Enter` accepts, `Esc` cancels |
+| `Ctrl+0` | Select a region — drag, resize with the handles, `Enter` accepts, `Esc` cancels |
 
 Every capture is copied to the clipboard **and** archived to `~/Pictures/Screenshots`
 with a timestamp, so you can paste it now or dig it out later.
@@ -75,7 +75,7 @@ SNAPCLIP_FULL_KEY='<Primary>F9' SNAPCLIP_REGION_KEY='<Primary>F10' ./install.sh
 
 Run `./uninstall.sh` before switching keys, otherwise the old binding is left behind.
 
-**If `Ctrl+Menu` does nothing:** many ASUS VivoBook X515 keyboards have no physical Menu
+**If `Ctrl+0` does nothing:** many ASUS VivoBook X515 keyboards have no physical Menu
 key even though X maps `keycode 135`. Run the key tester and press the key you want:
 
 ```sh
